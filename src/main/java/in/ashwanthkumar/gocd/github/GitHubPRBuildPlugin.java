@@ -52,6 +52,7 @@ public class GitHubPRBuildPlugin implements GoPlugin {
     public static final String REQUEST_CHECKOUT = "checkout";
 
     public static final String BRANCH_TO_REVISION_MAP = "BRANCH_TO_REVISION_MAP";
+    public static final String LAST_EMITTED_BRANCH = "LAST_EMITTED_BRANCH";
     private static final String DATE_PATTERN = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
 
     public static final int SUCCESS_RESPONSE_CODE = 200;
@@ -277,16 +278,33 @@ public class GitHubPRBuildPlugin implements GoPlugin {
                     .getScmConfigurationView()
                     .getBranchFilter(configuration);
 
-            // Collect ALL branches with new changes. The previous version of this loop
-            // emitted only the first changed branch per call, which caused starvation:
-            // a busy branch that always came first in HashMap iteration order would
-            // block every other PR from ever being reported.
-            for (String branch : newBranchToRevisionMap.keySet()) {
+            // GoCD only processes one revision per plugin response, so the loop has
+            // to emit a single branch per call. To avoid starving any branch, iterate
+            // the branches in a deterministic order and rotate starting point after
+            // the last emitted branch persisted in scm-data. This guarantees that,
+            // over successive calls, every changed branch eventually gets its turn.
+            String lastEmittedBranch = scmData.get(LAST_EMITTED_BRANCH);
+            List<String> orderedBranches = new ArrayList<String>(newBranchToRevisionMap.keySet());
+            Collections.sort(orderedBranches);
+            if (lastEmittedBranch != null && !orderedBranches.isEmpty()) {
+                int idx = orderedBranches.indexOf(lastEmittedBranch);
+                if (idx >= 0) {
+                    Collections.rotate(orderedBranches, -(idx + 1));
+                }
+            }
+
+            String nextEmittedBranch = lastEmittedBranch;
+            for (String branch : orderedBranches) {
                 if (branchFilter.isBranchValid(branch)) {
                     if (branchHasNewChange(oldBranchToRevisionMap.get(branch), newBranchToRevisionMap.get(branch))) {
+                        // Only one revision per response is honored by GoCD; break after
+                        // recording the first match in the rotated order. The rest will
+                        // be picked up on subsequent polls starting after this branch.
                         String newValue = newBranchToRevisionMap.get(branch);
                         newerRevisions.put(branch, newValue);
                         oldBranchToRevisionMap.put(branch, newValue);
+                        nextEmittedBranch = branch;
+                        break;
                     }
                 } else {
                     LOGGER.debug(String.format("Branch %s is filtered by branch matcher", branch));
@@ -299,6 +317,9 @@ public class GitHubPRBuildPlugin implements GoPlugin {
                 Map<String, Object> response = new HashMap<String, Object>();
                 Map<String, String> scmDataMap = new HashMap<String, String>();
                 scmDataMap.put(BRANCH_TO_REVISION_MAP, JSONUtils.toJSON(newBranchToRevisionMap));
+                if (lastEmittedBranch != null) {
+                    scmDataMap.put(LAST_EMITTED_BRANCH, lastEmittedBranch);
+                }
                 response.put("scm-data", scmDataMap);
                 return renderJSON(SUCCESS_RESPONSE_CODE, response);
             } else {
@@ -338,6 +359,9 @@ public class GitHubPRBuildPlugin implements GoPlugin {
                 // it will be the same as there are no any changes
                 // (see if (newerRevisions.isEmpty()) { ... } clause)
                 scmDataMap.put(BRANCH_TO_REVISION_MAP, JSONUtils.toJSON(oldBranchToRevisionMap));
+                if (nextEmittedBranch != null) {
+                    scmDataMap.put(LAST_EMITTED_BRANCH, nextEmittedBranch);
+                }
                 response.put("scm-data", scmDataMap);
                 return renderJSON(SUCCESS_RESPONSE_CODE, response);
             }

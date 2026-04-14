@@ -283,12 +283,13 @@ public class GitHubPRBuildPluginTest {
     }
 
     @Test
-    public void shouldReportAllChangedBranchesNotJustFirst() {
-        // Regression test for the starvation bug: when multiple branches had new
-        // revisions, the plugin used to `break` after the first match and emit only
-        // one. If one branch was always first in HashMap iteration order, the others
-        // would never be reported. This test asserts that ALL changed branches are
-        // recorded in the response scm-data after a single call.
+    public void shouldRotateEmittedBranchAcrossCallsToAvoidStarvation() {
+        // Regression test for the starvation bug: GoCD only processes one revision
+        // per plugin response, so the loop emits a single branch per call. Without
+        // rotation, a branch that always came first in iteration order would starve
+        // the others. This test asserts that successive calls emit different
+        // branches by rotating the iteration start point after LAST_EMITTED_BRANCH,
+        // so all three pending branches are eventually reported.
         GitFactory gitFactory = mock(GitFactory.class);
         GitFolderFactory gitFolderFactory = mock(GitFolderFactory.class);
         GitHubPRBuildPlugin plugin = new GitHubPRBuildPlugin(
@@ -301,7 +302,6 @@ public class GitHubPRBuildPluginTest {
 
         GitHelper helper = mock(GitHelper.class);
         when(gitFactory.create(any(), any())).thenReturn(helper);
-        // Three branches, all with new revisions compared to the empty scm-data.
         LinkedHashMap<String, String> branches = new LinkedHashMap<String, String>();
         branches.put("pr-1", "sha-one");
         branches.put("pr-2", "sha-two");
@@ -312,16 +312,51 @@ public class GitHubPRBuildPluginTest {
             return new Revision(sha, new Date(), "", "", "", Collections.<ModifiedFile>emptyList());
         });
 
-        GoPluginApiRequest request = mockRequest();
-        GoPluginApiResponse response = pluginSpy.handleLatestRevisionSince(request);
+        Set<String> emittedBranches = new HashSet<String>();
+        String lastEmitted = null;
+        Map<String, String> branchState = new HashMap<String, String>();
 
-        assertThat(response.responseCode(), is(200));
-        Map<String, Map<String, String>> responseBody = JSONUtils.fromJSON(response.responseBody());
-        String savedMap = responseBody.get("scm-data").get("BRANCH_TO_REVISION_MAP");
-        // All three new revisions must be saved, not just the first one encountered.
-        assertThat(savedMap, containsString("\"pr-1\":\"sha-one\""));
-        assertThat(savedMap, containsString("\"pr-2\":\"sha-two\""));
-        assertThat(savedMap, containsString("\"pr-3\":\"sha-three\""));
+        // Simulate three successive poll cycles. Each cycle should emit one new
+        // branch; by the third cycle all three must have been emitted at least once.
+        for (int i = 0; i < 3; i++) {
+            GoPluginApiRequest request = mockRequestWithState(branchState, lastEmitted);
+            GoPluginApiResponse response = pluginSpy.handleLatestRevisionSince(request);
+            assertThat(response.responseCode(), is(200));
+            Map<String, Map<String, String>> body = JSONUtils.fromJSON(response.responseBody());
+            Map<String, String> scmData = body.get("scm-data");
+            lastEmitted = scmData.get("LAST_EMITTED_BRANCH");
+            if (lastEmitted != null) {
+                emittedBranches.add(lastEmitted);
+            }
+            branchState = JSONUtils.fromJSON(scmData.get("BRANCH_TO_REVISION_MAP"));
+        }
+
+        assertThat(emittedBranches.size(), is(3));
+        assertTrue(emittedBranches.contains("pr-1"));
+        assertTrue(emittedBranches.contains("pr-2"));
+        assertTrue(emittedBranches.contains("pr-3"));
+    }
+
+    private GoPluginApiRequest mockRequestWithState(Map<String, String> branchState, String lastEmittedBranch) {
+        GoPluginApiRequest request = mock(GoPluginApiRequest.class);
+        StringBuilder scmData = new StringBuilder();
+        scmData.append("\"BRANCH_TO_REVISION_MAP\": ")
+                .append(new Gson().toJson(JSONUtils.toJSON(branchState)));
+        if (lastEmittedBranch != null) {
+            scmData.append(", \"LAST_EMITTED_BRANCH\": \"").append(lastEmittedBranch).append("\"");
+        }
+        when(request.requestBody()).thenReturn("{\n" +
+                "    \"scm-configuration\": {\n" +
+                "        \"url\": {\n" +
+                "            \"value\": \"https://github.com/mdaliejaz/samplerepo.git\"\n" +
+                "        }\n" +
+                "    },\n" +
+                "    \"scm-data\": {\n" +
+                "        " + scmData.toString() + "\n" +
+                "    },\n" +
+                "    \"flyweight-folder\": \"\"\n" +
+                "}\n");
+        return request;
     }
 
     private GoPluginApiRequest mockRequest() {
