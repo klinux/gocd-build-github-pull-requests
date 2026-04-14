@@ -282,6 +282,48 @@ public class GitHubPRBuildPluginTest {
         assertThat(response.responseCode(), is(200));
     }
 
+    @Test
+    public void shouldReportAllChangedBranchesNotJustFirst() {
+        // Regression test for the starvation bug: when multiple branches had new
+        // revisions, the plugin used to `break` after the first match and emit only
+        // one. If one branch was always first in HashMap iteration order, the others
+        // would never be reported. This test asserts that ALL changed branches are
+        // recorded in the response scm-data after a single call.
+        GitFactory gitFactory = mock(GitFactory.class);
+        GitFolderFactory gitFolderFactory = mock(GitFolderFactory.class);
+        GitHubPRBuildPlugin plugin = new GitHubPRBuildPlugin(
+                new GerritProvider(),
+                gitFactory,
+                gitFolderFactory,
+                mockGoApplicationAccessor()
+        );
+        GitHubPRBuildPlugin pluginSpy = spy(plugin);
+
+        GitHelper helper = mock(GitHelper.class);
+        when(gitFactory.create(any(), any())).thenReturn(helper);
+        // Three branches, all with new revisions compared to the empty scm-data.
+        LinkedHashMap<String, String> branches = new LinkedHashMap<String, String>();
+        branches.put("pr-1", "sha-one");
+        branches.put("pr-2", "sha-two");
+        branches.put("pr-3", "sha-three");
+        when(helper.getBranchToRevisionMap(anyString())).thenReturn(branches);
+        when(helper.getDetailsForRevision(anyString())).thenAnswer(invocation -> {
+            String sha = invocation.getArgument(0);
+            return new Revision(sha, new Date(), "", "", "", Collections.<ModifiedFile>emptyList());
+        });
+
+        GoPluginApiRequest request = mockRequest();
+        GoPluginApiResponse response = pluginSpy.handleLatestRevisionSince(request);
+
+        assertThat(response.responseCode(), is(200));
+        Map<String, Map<String, String>> responseBody = JSONUtils.fromJSON(response.responseBody());
+        String savedMap = responseBody.get("scm-data").get("BRANCH_TO_REVISION_MAP");
+        // All three new revisions must be saved, not just the first one encountered.
+        assertThat(savedMap, containsString("\"pr-1\":\"sha-one\""));
+        assertThat(savedMap, containsString("\"pr-2\":\"sha-two\""));
+        assertThat(savedMap, containsString("\"pr-3\":\"sha-three\""));
+    }
+
     private GoPluginApiRequest mockRequest() {
         GoPluginApiRequest request = mock(GoPluginApiRequest.class);
         when(request.requestBody()).thenReturn("{\n" +
