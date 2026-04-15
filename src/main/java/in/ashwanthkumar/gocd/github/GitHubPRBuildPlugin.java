@@ -286,30 +286,57 @@ public class GitHubPRBuildPlugin implements GoPlugin {
             String lastEmittedBranch = scmData.get(LAST_EMITTED_BRANCH);
             List<String> orderedBranches = new ArrayList<String>(newBranchToRevisionMap.keySet());
             Collections.sort(orderedBranches);
+            LOGGER.info(String.format(
+                "[cora-debug] url=%s scm-data-keys=%s last-emitted=%s total-branches=%d first-3-sorted=%s",
+                gitConfig.getUrl(),
+                scmData == null ? "null" : scmData.keySet().toString(),
+                lastEmittedBranch,
+                orderedBranches.size(),
+                orderedBranches.subList(0, Math.min(3, orderedBranches.size()))
+            ));
             if (lastEmittedBranch != null && !orderedBranches.isEmpty()) {
                 int idx = orderedBranches.indexOf(lastEmittedBranch);
                 if (idx >= 0) {
                     Collections.rotate(orderedBranches, -(idx + 1));
+                    LOGGER.info(String.format(
+                        "[cora-debug] rotated past %s, first-3-after-rotate=%s",
+                        lastEmittedBranch,
+                        orderedBranches.subList(0, Math.min(3, orderedBranches.size()))
+                    ));
+                } else {
+                    LOGGER.info(String.format(
+                        "[cora-debug] last-emitted %s not in current branches, starting from head",
+                        lastEmittedBranch
+                    ));
                 }
             }
 
             String nextEmittedBranch = lastEmittedBranch;
+            int changedBranchesCount = 0;
             for (String branch : orderedBranches) {
                 if (branchFilter.isBranchValid(branch)) {
                     if (branchHasNewChange(oldBranchToRevisionMap.get(branch), newBranchToRevisionMap.get(branch))) {
-                        // Only one revision per response is honored by GoCD; break after
-                        // recording the first match in the rotated order. The rest will
-                        // be picked up on subsequent polls starting after this branch.
-                        String newValue = newBranchToRevisionMap.get(branch);
-                        newerRevisions.put(branch, newValue);
-                        oldBranchToRevisionMap.put(branch, newValue);
-                        nextEmittedBranch = branch;
-                        break;
+                        changedBranchesCount++;
+                        if (newerRevisions.isEmpty()) {
+                            // Only one revision per response is honored by GoCD; break after
+                            // recording the first match in the rotated order. The rest will
+                            // be picked up on subsequent polls starting after this branch.
+                            String newValue = newBranchToRevisionMap.get(branch);
+                            newerRevisions.put(branch, newValue);
+                            oldBranchToRevisionMap.put(branch, newValue);
+                            nextEmittedBranch = branch;
+                        }
                     }
                 } else {
                     LOGGER.debug(String.format("Branch %s is filtered by branch matcher", branch));
                 }
             }
+            LOGGER.info(String.format(
+                "[cora-debug] url=%s changed-branches=%d emitted=%s",
+                gitConfig.getUrl(),
+                changedBranchesCount,
+                nextEmittedBranch
+            ));
 
             if (newerRevisions.isEmpty()) {
                 LOGGER.debug(String.format("No updated PRs found. Old: %s New: %s", oldBranchToRevisionMap, newBranchToRevisionMap));
